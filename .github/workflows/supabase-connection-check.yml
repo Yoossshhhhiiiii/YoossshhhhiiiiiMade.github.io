@@ -1,0 +1,76 @@
+name: Supabase connection check
+
+on:
+  schedule:
+    # UTC; Taiwan time: 01:17, 09:17, 17:17. GitHub may delay scheduled runs.
+    - cron: '17 1,9,17 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/supabase-connection-check.yml'
+
+# No checkout, repository writes, stored credentials, or third-party actions.
+permissions: {}
+
+concurrency:
+  group: supabase-connection-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    # Prevent a fork from unintentionally polling the production project.
+    if: github.repository == 'Yoossshhhhiiiii/YoossshhhhiiiiiMade.github.io'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      SUPABASE_URL: https://nhunrezwvfwqqappdqij.supabase.co
+      # This is the same public browser key as cloud-config.js, not a secret.
+      SUPABASE_PUBLISHABLE_KEY: sb_publishable_zfBlRPXm_GoPnIBpUUHX6Q_ErGacxU0
+    steps:
+      - name: Check database connection without accessing inventory
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          # Only this zero-argument function is called. No authentication session,
+          # inventory endpoint, service-role key, or database password is used.
+          endpoint = os.environ['SUPABASE_URL'].rstrip('/') + '/rest/v1/rpc/warehouse_connection_check'
+          request = urllib.request.Request(endpoint, method='GET', headers={
+              'apikey': os.environ['SUPABASE_PUBLISHABLE_KEY'],
+              'Accept': 'application/json',
+              'Cache-Control': 'no-cache',
+              'User-Agent': 'warehouse-connection-check/1.0',
+          })
+          retryable = {408, 425, 429, 500, 502, 503, 504}
+          for attempt in range(1, 4):
+              try:
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      if response.status != 200 or json.load(response) is not True:
+                          raise SystemExit('::error::Unexpected connection-check response.')
+                  stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                  message = f'Connection successful at {stamp}. No inventory was accessed or modified.'
+                  print(message)
+                  summary = os.environ.get('GITHUB_STEP_SUMMARY')
+                  if summary:
+                      with open(summary, 'a', encoding='utf-8') as report:
+                          report.write(message + '\n')
+                  break
+              except urllib.error.HTTPError as error:
+                  print(f'Attempt {attempt}/3: HTTP {error.code}.')
+                  if error.code not in retryable or attempt == 3:
+                      raise SystemExit('::error::Database connection check failed. Check Supabase project status and the connection-check function.')
+              except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+                  print(f'Attempt {attempt}/3: connection unavailable ({type(error).__name__}).')
+                  if attempt == 3:
+                      raise SystemExit('::error::Database connection unavailable after three attempts.')
+              except (ValueError, UnicodeError):
+                  raise SystemExit('::error::Connection check did not return valid JSON.')
+              time.sleep(attempt * 10)
+          PY
